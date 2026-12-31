@@ -1,6 +1,8 @@
 #define GGML_COMMON_IMPL_CPP
 #define GGML_COMMON_DECL_CPP
 #include "ggml-common.h"
+#include <cstdlib>
+#include <type_traits>
 #include "ggml-backend-impl.h"
 
 #include "ggml-impl.h"
@@ -4896,6 +4898,13 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
                 return;
             }
 
+            const int64_t slice_cols = src0_cur_end - src0_cur_start;
+            // [fork] MXFP4 prefill: per-row GEMV loses badly to plain vec_dot grouping;
+            // use the 8x8 GEMM kernel over chunks of this expert's rows (gather acts, scatter out).
+            // LLAMA_REPACK_NO_GEMM=1 disables (A/B).
+            static const bool rp_no_gemm = getenv("LLAMA_REPACK_NO_GEMM") != nullptr;
+            const bool use_gemm = std::is_same_v<BLOC_TYPE, block_mxfp4> && !rp_no_gemm && nr1 >= 16 && slice_cols >= 8;
+            if (!use_gemm) {
             for (int ir1 = 0; ir1 < nr1; ir1++) {
                 struct mmid_row_mapping row_mapping = MMID_MATRIX_ROW(cur_a, ir1);
 
@@ -4911,7 +4920,54 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
 
                 gemv<BLOC_TYPE, INTER_SIZE, NB_COLS, PARAM_TYPE>(
                     ne00, (float *) ((char *) dst->data + (i1 * nb1 + i2 * nb2)) + src0_cur_start, ne01,
-                    src0_cur + src0_cur_start * nb01, src1_col, 1, src0_cur_end - src0_cur_start);
+                    src0_cur + src0_cur_start * nb01, src1_col, 1, slice_cols);
+            }
+            } else {
+                const int64_t chunk_rows = 32;
+                thread_local char * rp_buf = nullptr;
+                thread_local size_t rp_cap = 0;
+                const size_t need = (size_t) chunk_rows * ne10 * sizeof(float) +
+                                    (size_t) chunk_rows * nbw1 +
+                                    (size_t) chunk_rows * slice_cols * sizeof(float);
+                if (rp_cap < need) {
+                    free(rp_buf);
+                    rp_buf = (char *) malloc(need);
+                    GGML_ASSERT(rp_buf != nullptr);
+                    rp_cap = need;
+                }
+                float * tmp_f32   = (float *) rp_buf;
+                char *  gemm_acts = rp_buf + (size_t) chunk_rows * ne10 * sizeof(float);
+                float * gemm_out  = (float *) (gemm_acts + (size_t) chunk_rows * nbw1);
+                for (int64_t ir1 = 0; ir1 < nr1; ) {
+                    const int64_t cur_chunk = MIN(chunk_rows, nr1 - ir1);
+                    const int64_t gemm_rows = cur_chunk - (cur_chunk % 4);
+                    // GEMM kernels expect quantize_mat interleaved activations: gather float rows, quantize
+                    for (int64_t c = 0; c < gemm_rows; ++c) {
+                        struct mmid_row_mapping rm = MMID_MATRIX_ROW(cur_a, ir1 + c);
+                        const float * src_row = (const float *) ((const char *) src1->data + (rm.i1 % ne11) * nb11 + rm.i2 * nb12);
+                        memcpy(tmp_f32 + c * ne10, src_row, ne10 * sizeof(float));
+                    }
+                    for (int64_t c = 0; c < gemm_rows; c += 4) {
+                        ggml_quantize_mat_t<INTER_SIZE, PARAM_TYPE>(tmp_f32 + c * ne10, gemm_acts + c * nbw1, 4, ne10);
+                    }
+                    if (gemm_rows > 0) {
+                        gemm<BLOC_TYPE, INTER_SIZE, NB_COLS, PARAM_TYPE>(ne00, gemm_out, slice_cols,
+                                src0_cur + src0_cur_start * nb01, gemm_acts, gemm_rows, slice_cols);
+                        for (int64_t c = 0; c < gemm_rows; ++c) {
+                            struct mmid_row_mapping rm = MMID_MATRIX_ROW(cur_a, ir1 + c);
+                            float * dst_col = (float *) ((char *) dst->data + (rm.i1 * nb1 + rm.i2 * nb2)) + src0_cur_start;
+                            memcpy(dst_col, gemm_out + c * slice_cols, slice_cols * sizeof(float));
+                        }
+                    }
+                    for (int64_t c = gemm_rows; c < cur_chunk; ++c) {
+                        struct mmid_row_mapping rm = MMID_MATRIX_ROW(cur_a, ir1 + c);
+                        const auto * src1_col = (const char *) wdata + ((rm.i1 % ne11) * nbw1 + rm.i2 * nbw2);
+                        gemv<BLOC_TYPE, INTER_SIZE, NB_COLS, PARAM_TYPE>(
+                            ne00, (float *) ((char *) dst->data + (rm.i1 * nb1 + rm.i2 * nb2)) + src0_cur_start, ne01,
+                            src0_cur + src0_cur_start * nb01, src1_col, 1, slice_cols);
+                    }
+                    ir1 += cur_chunk;
+                }
             }
         }
 #undef MMID_MATRIX_ROW

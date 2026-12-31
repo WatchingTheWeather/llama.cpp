@@ -27,6 +27,11 @@
 #include <sstream>
 #include <string>
 #include <unordered_set>
+#include <unordered_map>
+#include <mutex>
+#include <cstdlib>
+#include <cstdio>
+#include <vector>
 
 // dedup helpers
 
@@ -2512,6 +2517,142 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     );
 }
 
+
+// [fork EP spike] static expert sharding across Vulkan devices + CPU views.
+// Enabled by LLAMA_EP="n_vk0,n_vk1,n_cpu" (expert counts per shard, sum must equal n_expert).
+// GPU shards are contiguous copies of the expert range on the n-th Vulkan device,
+// the CPU shard is a view of the host experts. NemoChonk only, MoE cache disabled.
+struct ep_shard_key {
+    const ggml_tensor * full;
+    int64_t lo;
+    int64_t nseg;
+    int64_t dev;
+    bool operator==(const ep_shard_key & o) const {
+        return full == o.full && lo == o.lo && nseg == o.nseg && dev == o.dev;
+    }
+};
+struct ep_shard_key_hash {
+    size_t operator()(const ep_shard_key & k) const {
+        size_t h = std::hash<const void *>{}(k.full);
+        h ^= std::hash<int64_t>{}(k.lo * 1000003 + k.nseg * 9176 + k.dev + 1) + 0x9e3779b9 + (h << 6) + (h >> 2);
+        return h;
+    }
+};
+struct ep_state_struct {
+    std::mutex mutex;
+    bool parsed = false;
+    bool enabled = false;
+    int64_t counts[3] = { 0, 0, 0 };
+    std::unordered_map<ep_shard_key, ggml_tensor *, ep_shard_key_hash> shards;
+    std::vector<ggml_context *> ctxs;
+    std::vector<ggml_backend_buffer_t> bufs;
+};
+static ep_state_struct & ep_state() {
+    static ep_state_struct st;
+    return st;
+}
+static ggml_backend_dev_t ep_vulkan_dev(int idx) {
+    int found = -1;
+    for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+        ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+        const char * name = ggml_backend_dev_name(dev);
+        if (name != nullptr && strncmp(name, "Vulkan", 6) == 0) {
+            if (++found == idx) {
+                return dev;
+            }
+        }
+    }
+    return nullptr;
+}
+static void ep_parse() {
+    auto & st = ep_state();
+    st.parsed = true;
+    const char * env = getenv("LLAMA_EP");
+    if (env == nullptr || env[0] == '\0' || strcmp(env, "0") == 0) {
+        return;
+    }
+    long long a = -1, b = -1, c = -1;
+    if (sscanf(env, "%lld,%lld,%lld", &a, &b, &c) != 3 || a < 0 || b < 0 || c < 0) {
+        fprintf(stderr, "[ep] bad LLAMA_EP=%s, expected n_vk0,n_vk1,n_cpu\n", env);
+        return;
+    }
+    if ((a > 0 && ep_vulkan_dev(0) == nullptr) || (b > 0 && ep_vulkan_dev(1) == nullptr)) {
+        fprintf(stderr, "[ep] LLAMA_EP=%s but a Vulkan device is missing, disabling\n", env);
+        return;
+    }
+    st.counts[0] = a;
+    st.counts[1] = b;
+    st.counts[2] = c;
+    st.enabled = true;
+    fprintf(stderr, "[ep] enabled counts=%lld,%lld,%lld\n", a, b, c);
+}
+static ggml_tensor * ep_find_shard(ggml_tensor * full, int64_t lo, int64_t nseg, int dev_idx) {
+    auto & st = ep_state();
+    const ep_shard_key key{ full, lo, nseg, dev_idx };
+    const auto it = st.shards.find(key);
+    return it != st.shards.end() ? it->second : nullptr;
+}
+static ggml_tensor * ep_create_shard(ggml_tensor * full, int64_t lo, int64_t nseg, int dev_idx) {
+    auto & st = ep_state();
+    ggml_tensor * existing = ep_find_shard(full, lo, nseg, dev_idx);
+    if (existing != nullptr) {
+        return existing;
+    }
+    const ep_shard_key key{ full, lo, nseg, dev_idx };
+    ggml_backend_dev_t dev = ep_vulkan_dev(dev_idx);
+    GGML_ASSERT(dev != nullptr);
+    ggml_init_params params = { ggml_tensor_overhead()*2 + 1024, nullptr, true };
+    ggml_context * ctx = ggml_init(params);
+    GGML_ASSERT(ctx != nullptr);
+    ggml_tensor * t = ggml_new_tensor_3d(ctx, full->type, full->ne[0], full->ne[1], nseg);
+    ggml_backend_buffer_type_t buft = ggml_backend_dev_buffer_type(dev);
+    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
+    GGML_ASSERT(buf != nullptr);
+    const size_t slab = full->nb[2];
+    const size_t full_bytes = ggml_nbytes(full);
+    void * host = malloc(full_bytes);
+    GGML_ASSERT(host != nullptr);
+    ggml_backend_tensor_get(full, host, 0, full_bytes);
+    ggml_backend_tensor_set(t, (const char *) host + (size_t) lo*slab, 0, slab*(size_t) nseg);
+    free(host);
+    st.ctxs.push_back(ctx);
+    st.bufs.push_back(buf);
+    st.shards[key] = t;
+    fprintf(stderr, "[ep] shard %s lo=%lld nseg=%lld dev=%s bytes=%zu\n", full->name, (long long) lo, (long long) nseg, ggml_backend_dev_name(dev), slab*(size_t) nseg);
+    return t;
+}
+// create all GPU shards for the model; called from llama_context before sched_reserve,
+// when the model tensors are allocated (fit-trial no_alloc contexts are skipped by the data check)
+void llama_ep_init(const llama_model & model) {
+    auto & st = ep_state();
+    {
+        std::lock_guard<std::mutex> lock(st.mutex);
+        if (!st.parsed) {
+            ep_parse();
+        }
+    }
+    if (!st.enabled || model.arch != LLM_ARCH_NEMOCHONK) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(st.mutex);
+    const int64_t seg_lo[2] = { 0, st.counts[0] };
+    for (size_t il = 0; il < model.layers.size(); ++il) {
+        ggml_tensor * up   = model.layers[il].ffn_up_exps;
+        ggml_tensor * down = model.layers[il].ffn_down_exps;
+        if (up == nullptr || down == nullptr || up->ne[2] != model.hparams.n_expert ||
+                up->data == nullptr || down->data == nullptr) {
+            continue;
+        }
+        for (int s = 0; s < 2; ++s) {
+            if (st.counts[s] > 0) {
+                ep_create_shard(up, seg_lo[s], st.counts[s], s);
+                ep_create_shard(down, seg_lo[s], st.counts[s], s);
+            }
+        }
+    }
+    fprintf(stderr, "[ep] init done, shards=%zu\n", st.shards.size());
+}
+
 ggml_tensor * llm_graph_context::build_moe_ffn(
          ggml_tensor * cur,
          ggml_tensor * gate_inp,
@@ -2715,6 +2856,94 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         ggml_tensor * repeated = ggml_repeat_4d(ctx0, cur, n_embd, n_expert_used, n_tokens, 1);
         cur = ggml_mul(ctx0, repeated, weights);
         cb(cur, "ffn_moe_weighted", il);
+    }
+
+    // [fork EP spike] expert-parallel static shards (see ep_state_struct above)
+    {
+        auto & ep_st = ep_state();
+        if (!ep_st.parsed) {
+            ep_parse();
+        }
+        bool ep_ok = ep_st.enabled && arch == LLM_ARCH_NEMOCHONK && !gate_exps && !gate_up_exps &&
+            !up_exps_b && !gate_exps_b && !gate_up_exps_b && !down_exps_b && !post_exp_norm &&
+            type_op == LLM_FFN_RELU_SQR && !weight_before_ffn && cache.slots == nullptr && moe_cache == nullptr && il >= 0 &&
+            ep_st.counts[0] + ep_st.counts[1] + ep_st.counts[2] == n_expert;
+        if (ep_ok) {
+            // shards must exist (created at context init) and their devices must be in this sched
+            for (int ep_s = 0; ep_s < 2 && ep_ok; ++ep_s) {
+                if (ep_st.counts[ep_s] == 0) {
+                    continue;
+                }
+                ggml_backend_dev_t ep_dev = ep_vulkan_dev(ep_s);
+                bool ep_in_sched = false;
+                for (int ep_b = 0; ep_b < ggml_backend_sched_get_n_backends(sched); ++ep_b) {
+                    if (ggml_backend_get_device(ggml_backend_sched_get_backend(sched, ep_b)) == ep_dev) {
+                        ep_in_sched = true;
+                    }
+                }
+                const int64_t ep_lo_chk = ep_s == 0 ? 0 : ep_st.counts[0];
+                std::lock_guard<std::mutex> ep_lock(ep_st.mutex);
+                if (!ep_in_sched || ep_find_shard(up_exps, ep_lo_chk, ep_st.counts[ep_s], ep_s) == nullptr ||
+                        ep_find_shard(down_exps, ep_lo_chk, ep_st.counts[ep_s], ep_s) == nullptr) {
+                    ep_ok = false;
+                }
+            }
+        }
+        if (ep_ok) {
+            const ggml_type ep_act_type = ggml_get_compute_type(ctx0);
+            const bool ep_f32 = llm_graph_f32_act(up_exps, true) || llm_graph_f32_act(down_exps, true);
+            ggml_tensor * ids_f = ggml_cast(ctx0, selected_experts, GGML_TYPE_F32);
+            ggml_tensor * ep_moe_out = nullptr;
+            int64_t ep_lo = 0;
+            for (int ep_s = 0; ep_s < 3; ++ep_s) {
+                const int64_t ep_nseg = ep_st.counts[ep_s];
+                const int64_t ep_hi = ep_lo + ep_nseg;
+                if (ep_nseg > 0) {
+                    ggml_tensor * up_w;
+                    ggml_tensor * down_w;
+                    if (ep_s < 2) {
+                        std::lock_guard<std::mutex> ep_lock(ep_st.mutex);
+                        up_w   = ep_find_shard(up_exps, ep_lo, ep_nseg, ep_s);
+                        down_w = ep_find_shard(down_exps, ep_lo, ep_nseg, ep_s);
+                        GGML_ASSERT(up_w != nullptr && down_w != nullptr);
+                    } else {
+                        up_w   = ggml_view_3d(ctx0, up_exps, up_exps->ne[0], up_exps->ne[1], ep_nseg, up_exps->nb[1], up_exps->nb[2], ep_lo*(int64_t) up_exps->nb[2]);
+                        down_w = ggml_view_3d(ctx0, down_exps, down_exps->ne[0], down_exps->ne[1], ep_nseg, down_exps->nb[1], down_exps->nb[2], ep_lo*(int64_t) down_exps->nb[2]);
+                    }
+                    ggml_tensor * ep_a = ggml_scale_bias(ctx0, ids_f, 1.0f, -(float) ep_lo);
+                    ggml_tensor * ids_loc = ggml_cast(ctx0, ggml_clamp(ctx0, ep_a, 0.0f, (float) (ep_nseg - 1)), GGML_TYPE_I32);
+                    ggml_tensor * ep_mask = ggml_mul(ctx0, ggml_clamp(ctx0, ep_a, 0.0f, 1.0f),
+                            ggml_clamp(ctx0, ggml_scale_bias(ctx0, ids_f, -1.0f, (float) ep_hi), 0.0f, 1.0f));
+                    ep_mask = ggml_reshape_3d(ctx0, ep_mask, 1, n_expert_used, n_tokens);
+                    if (ep_f32) {
+                        ggml_set_compute_type(ctx0, GGML_TYPE_F32);
+                    }
+                    ggml_tensor * ep_up = build_lora_mm_id(up_w, cur, ids_loc, nullptr, true, il);
+                    cb(ep_up, "ffn_moe_up_ep", il);
+                    ggml_tensor * ep_act = ggml_sqr(ctx0, build_relu_clamp(ctx0, ep_up, hparams.relu_clamp));
+                    ggml_set_compute_type(ctx0, ep_act_type);
+                    ggml_tensor * ep_down = build_lora_mm_id(down_w, ep_act, ids_loc, nullptr, true, il);
+                    cb(ep_down, "ffn_moe_down_ep", il);
+                    ggml_tensor * ep_contrib = ggml_mul(ctx0, ggml_mul(ctx0, ep_down, weights), ep_mask);
+                    ggml_tensor * shard_out = nullptr;
+                    for (int64_t ep_i = 0; ep_i < n_expert_used; ++ep_i) {
+                        ggml_tensor * v = ggml_view_2d(ctx0, ep_contrib, n_embd, n_tokens, ep_contrib->nb[2], ep_i*ep_contrib->nb[1]);
+                        ggml_build_forward_expand(gf, v);
+                        shard_out = shard_out == nullptr ? v : ggml_add(ctx0, shard_out, v);
+                    }
+                    ep_moe_out = ep_moe_out == nullptr ? shard_out : ggml_add(ctx0, ep_moe_out, shard_out);
+                }
+                ep_lo = ep_hi;
+            }
+            if (ep_moe_out != nullptr) {
+                if (!ggml_is_contiguous(ep_moe_out)) {
+                    ep_moe_out = ggml_cont(ctx0, ep_moe_out);
+                }
+                cb(ep_moe_out, "ffn_moe_out_ep", il);
+                ggml_build_forward_expand(gf, ep_moe_out);
+                return ep_moe_out;
+            }
+        }
     }
 
     // the experts selected by mm_ids, up to the down projection, from the MoE cache if cached

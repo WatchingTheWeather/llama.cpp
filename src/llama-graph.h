@@ -25,6 +25,7 @@ struct llama_prec_policy;
 struct llama_hadamard;
 
 class llama_moe_cache;
+void llama_ep_init(const llama_model & model);
 struct llama_weight_scales;
 
 struct llama_memory_context_i;

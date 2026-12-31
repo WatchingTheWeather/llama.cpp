@@ -693,11 +693,11 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
             return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_1, "attn_output.weight", "ssm_out.weight");
         }
         if (std::regex_match(tensor_name, pattern_ssm_dt) || std::regex_match(tensor_name, pattern_ssm_a)) {
-            return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_0, "ssm_out.weight");
+            return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_0, "ssm_out.weight", "attn_output.weight");
         }
         if (std::regex_match(tensor_name, pattern_ssm_alpha) || std::regex_match(tensor_name, pattern_ssm_beta) ||
                 std::regex_match(tensor_name, pattern_ssm_beta_alpha) || std::regex_match(tensor_name, pattern_ssm_beta_alpha_cat)) {
-            return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_1, "ssm_out.weight");
+            return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_1, "ssm_out.weight", "attn_output.weight");
         }
         if (std::regex_match(tensor_name, pattern_r_cache) || std::regex_match(tensor_name, pattern_s_cache) ||
                 std::regex_match(tensor_name, pattern_spk_cache) || std::regex_match(tensor_name, pattern_spv_cache) ||
@@ -706,10 +706,10 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
                 // the LFM2 shortconv block runs fully mirrored, so its conv state must be mirrored too
                 return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_MIRRORED, "");
             }
-            return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_0, "ssm_out.weight");
+            return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_0, "ssm_out.weight", "attn_output.weight");
         }
         if (std::regex_match(tensor_name, pattern_ssm_conv1d)) {
-            return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_1, "ssm_out.weight");
+            return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_1, "ssm_out.weight", "attn_output.weight");
         }
         if (std::regex_match(tensor_name, pattern_ssm_out_weight)) {
             return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_0);
@@ -1387,14 +1387,22 @@ static buft_list_t make_cpu_buft_list(const std::vector<llama_device> & devices,
     // generally, this will be done using the first device in the list
     // a better approach would be to handle this on a weight-by-weight basis using the offload_op
     // function of the device to determine if it would benefit from being stored in a host buffer
-    if (!no_host) {
-        for (const auto & dev : devices) {
-            ggml_backend_buffer_type_t buft = ggml_backend_dev_host_buffer_type(dev.dev);
-            if (buft) {
-                buft_list.emplace_back(dev.dev, buft);
-                break;
+    // [fork] LLAMA_REPACK_PREFER=1 tries CPU extra bufts (e.g. CPU_REPACK) before the host buft,
+    // so CPU-resident matmul weights get repacked layouts instead of plain host copies
+    const bool repack_first = getenv("LLAMA_REPACK_PREFER") != nullptr;
+    auto add_host_buft = [&]() {
+        if (!no_host) {
+            for (const auto & dev : devices) {
+                ggml_backend_buffer_type_t buft = ggml_backend_dev_host_buffer_type(dev.dev);
+                if (buft) {
+                    buft_list.emplace_back(dev.dev, buft);
+                    break;
+                }
             }
         }
+    };
+    if (!repack_first) {
+        add_host_buft();
     }
 
     // add extra buffer types
@@ -1414,6 +1422,10 @@ static buft_list_t make_cpu_buft_list(const std::vector<llama_device> & devices,
                 ++extra_bufts;
             }
         }
+    }
+
+    if (repack_first) {
+        add_host_buft();
     }
 
     // add the CPU buffer type

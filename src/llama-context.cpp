@@ -681,6 +681,8 @@ llama_context::llama_context(
             throw std::runtime_error("the experts that are not in host memory need a MoE cache (moe_cache_size > 0)");
         }
 
+        llama_ep_init(model);
+
         sched_reserve();
 
         if (!cparams.flash_attn) {
