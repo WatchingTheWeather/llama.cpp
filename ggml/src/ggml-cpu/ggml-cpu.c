@@ -1657,7 +1657,22 @@ static void ggml_compute_forward_mul_mat_id_one_chunk(
 
                 char * dst_col = (char *) dst->data + (i1*nb1 + i2*nb2);
 
-                for (int64_t ir0 = iir0; ir0 < iir0 + blck_0 && ir0 < ir0_end; ++ir0) {
+                int64_t ir0 = iir0;
+#if defined(__x86_64__) && defined(__AVX2__)
+                if (type == GGML_TYPE_MXFP4) {
+                    static int r8_off = -1;
+                    if (r8_off < 0) {
+                        // opt-in only: measured slower (register pressure); LLAMA_R8=1 enables for experiments
+                        r8_off = getenv("LLAMA_R8") == NULL || getenv("LLAMA_NO_R8") != NULL;
+                    }
+                    if (!r8_off) {
+                        for (; ir0 + 8 <= MIN(iir0 + blck_0, ir0_end); ir0 += 8) {
+                            ggml_vec_dot_mxfp4_q8_0_r8((int) ne00, &tmp[ir0 - iir0], src0_cur + ir0*nb01, nb01, src1_col);
+                        }
+                    }
+                }
+#endif
+                for (; ir0 < iir0 + blck_0 && ir0 < ir0_end; ++ir0) {
                     vec_dot(ne00, &tmp[ir0 - iir0], 0, src0_cur + ir0*nb01, 0, src1_col, 0, 1);
                 }
 
